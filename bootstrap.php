@@ -14,12 +14,9 @@ use function Naf\guard;
 command()->add(QueueConsumeCommand::class);
 command()->add(QueueRetryFailedCommand::class);
 
-app()->container()->set(Queue::class, function () {
-    $qPath = app()->getBasePath() . FileDriver::DEFAULT_QUEUE_PATH;
-    $dPath = app()->getBasePath() . FileDriver::DEFAULT_DEADLETTER_PATH;
-
-    return new Queue(new FileDriver($qPath, $dPath));
-});
+app()->container()->set(Queue::class, static fn() => new Queue(
+    new FileDriver(app()->getBasePath() . FileDriver::DEFAULT_QUEUE_PATH),
+));
 
 if (!guard()->has('safePath')) {
     guard()->register('safePath', function ($path) {

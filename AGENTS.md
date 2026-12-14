@@ -59,14 +59,40 @@ requires `DelayedQueueDriverInterface` (the PDO driver supports it). Other drive
 never sleep in a worker to implement a delay. Delayed jobs keep normal transactional enqueue,
 coalescing, leases and retry behavior.
 
-## Recover failed PDO jobs
+## Recover failed jobs
 
-Run `PDODriver::install()` in an explicit migration to add `naf_queue_job_attempts`, then restart
-workers. This table records failures, retries, expired reservations and recoveries. Treat its
+Set `'queue' => ['deadletters' => 'naf_queue_deadletters']` in the host's `app/config.php`
+to store failed PDO jobs in their own table. For the file driver, set the same key to a
+local directory such as `storage/failed`. Relative config paths start at the application root.
+Omitting the key keeps failed PDO jobs in `naf_queue_jobs` and files in the existing
+deadletter directory. Keep error metadata in the envelope's `errors` field, outside
+the constructor payload. Manual retries start with a fresh attempt budget.
+
+Run `PDODriver::install()` in an explicit migration with the same configuration as the workers.
+It creates the configured table and moves existing failed rows with their original IDs.
+Restart workers afterwards. The `naf_queue_job_attempts` table records failures, retries,
+expired reservations and recoveries. Treat its
 payloads as sensitive. Use `queue:retry-failed --id=42` for a single failed queue row or omit
 the ID for bulk recovery. A conflicting active deduplication key leaves the failed job intact.
 A positive `queue:retry_max_delay` enables capped exponential backoff with jitter for leased jobs.
 For diagnostics use `QueueFailureDetailsInterface` on exceptions with a safe, fixed description.
+
+## Declare service dependencies
+
+For the PDO driver, run `$driver->install()` to create `naf_queue_services`. Annotate
+the job class with `#[Naf\Queue\Dependency\RequiresService('api')]`. Register the exact
+name in `queue.services.api` with a bounded `probe` callback or health check object and
+an `interval` in seconds. Repeat the attribute to require multiple services. Only
+class metadata is trusted. Limit simultaneous reservations for a service with
+`maxConcurrentJobs` when its capacity is smaller than the worker pool. File and legacy SQLite queues cannot coordinate service
+leases. Use the PDO driver for dependent jobs, including SQLite databases.
+
+A client can throw `DependencyUnavailableException('api')` for a confirmed outage.
+The driver refunds that reservation and skips blocked classes. Keep ordinary failures
+on the existing retry path. For a separate scheduler, set `queue.probe_on_reserve` to
+false and call `$driver->checkServices()` regularly from an independent scheduled job.
+Otherwise the PDO worker checks due services, including when idle. Use
+`$driver->serviceStatus()` for shared state and counts. Keep probes outside transactions.
 
 ## Change it here
 
