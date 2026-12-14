@@ -8,6 +8,7 @@ use Naf\CLI\Core\Input;
 use Naf\CLI\Core\Output;
 use Naf\Core\Config;
 use Naf\Queue\Commands\QueueConsumeCommand;
+use Naf\Queue\Commands\QueueRetryFailedCommand;
 use Naf\Queue\Core\Queue;
 use Naf\Queue\Core\QueueJobInterface;
 use Naf\Queue\Drivers\PDODriver;
@@ -50,6 +51,88 @@ final class QueueConsumeCommandTest extends TestCase
                 $container->set(Queue::class, $previous);
             } else {
                 $container->reset(Queue::class);
+            }
+        }
+    }
+
+    public function testWorkerBackoffAndTargetedRetryCommand(): void
+    {
+        $container = app()->container();
+        $config    = $container->get(Config::class);
+        $previous  = $container->has(Queue::class) ? $container->get(Queue::class) : null;
+        $pdo       = new PDO('sqlite::memory:');
+        $driver    = new PDODriver($pdo);
+        $driver->install();
+        $driver->enqueue('MissingWorkerProbe', []);
+        $container->set(Queue::class, new Queue($driver));
+        $container->set(Config::class, new Config(['queue' => [
+            'max_attempts'    => 3,
+            'retry_delay'     => 10,
+            'retry_max_delay' => 16,
+        ]]));
+
+        try {
+            $output = $this->createStub(Output::class);
+            $worker = $container->make(QueueConsumeCommand::class);
+            $input  = new Input(['--once'], $worker->getDefinition());
+            foreach ([10, 16] as $limit) {
+                $start = time();
+                self::assertSame(1, $worker->run($input, $output));
+                $due = (int) $pdo->query('SELECT available_at FROM naf_queue_jobs')->fetchColumn();
+                self::assertGreaterThanOrEqual($start + $limit / 2, $due);
+                self::assertLessThanOrEqual(time() + $limit, $due);
+                $pdo->exec('UPDATE naf_queue_jobs SET available_at=0');
+            }
+            self::assertSame(1, $worker->run($input, $output));
+            $driver->deadletter('Other', [], new RuntimeException());
+            $retry = $container->make(QueueRetryFailedCommand::class);
+
+            foreach ([['--id'], ['--id=0'], ['--id=abc'], ['--id=1', '--id=2'], ['--id=999']] as $arguments) {
+                self::assertSame(1, $retry->run(new Input($arguments, $retry->getDefinition()), $output));
+            }
+            self::assertSame(0, $retry->run(new Input(['--id=1'], $retry->getDefinition()), $output));
+            self::assertSame('MissingWorkerProbe', $driver->reserve()['class']);
+            self::assertNull($driver->reserve());
+        } finally {
+            $container->set(Config::class, $config);
+            if ($previous === null) {
+                $container->reset(Queue::class);
+            } else {
+                $container->set(Queue::class, $previous);
+            }
+        }
+    }
+
+    public function testWorkerContinuesAfterQuarantiningInvalidAndExpiredJobs(): void
+    {
+        $container = app()->container();
+        $previous  = $container->has(Queue::class) ? $container->get(Queue::class) : null;
+        $logger    = $container->get(LoggerInterface::class);
+        $pdo       = new PDO('sqlite::memory:');
+        $driver    = new PDODriver($pdo);
+        $driver->install();
+        $container->set(Queue::class, new Queue($driver));
+        $container->set(LoggerInterface::class, new NullLogger());
+        $driver->enqueue('Expired', []);
+        $driver->reserve();
+        $pdo->exec('UPDATE naf_queue_jobs SET attempts=3, lease_until=0');
+        $driver->enqueue('Invalid', []);
+        $pdo->exec("UPDATE naf_queue_jobs SET payload='null' WHERE job_class='Invalid'");
+        $driver->enqueue(DelayedWorkerProbe::class, []);
+        DelayedWorkerProbe::$runs = 0;
+
+        try {
+            $worker = $container->make(QueueConsumeCommand::class);
+            $input  = new Input(['--max-jobs=3', '--max-runtime=3'], $worker->getDefinition());
+            self::assertSame(0, $worker->run($input, $this->createStub(Output::class)));
+            self::assertSame(1, DelayedWorkerProbe::$runs);
+            self::assertSame(2, (int) $pdo->query("SELECT COUNT(*) FROM naf_queue_jobs WHERE state='failed'")->fetchColumn());
+        } finally {
+            $container->set(LoggerInterface::class, $logger);
+            if ($previous === null) {
+                $container->reset(Queue::class);
+            } else {
+                $container->set(Queue::class, $previous);
             }
         }
     }

@@ -10,7 +10,9 @@ use Naf\CLI\Core\Output;
 use Naf\Decorators\AutoResolvingContainer;
 use Naf\Queue\Core\QueueJobInterface;
 use Naf\Queue\Decorators\Drivers\ChannelDeadletterDriverInterface;
+use Naf\Queue\Drivers\JobDeadletteredException;
 use Naf\Queue\Drivers\LeaseQueueDriverInterface;
+use Naf\Queue\Drivers\PDODriver;
 use Naf\Queue\Drivers\QueueDeadletterDriverInterface;
 use RuntimeException;
 use Throwable;
@@ -89,7 +91,16 @@ class QueueConsumeCommand extends AbstractCommand
                 break;
             }
 
-            [$jobData, $channelUsed] = $this->popFromChannels($channels);
+            try {
+                [$jobData, $channelUsed] = $this->popFromChannels($channels);
+            } catch (JobDeadletteredException $error) {
+                log()->error($error->getMessage());
+                ++$jobCount;
+                if ($once) {
+                    return static::ERROR;
+                }
+                continue;
+            }
 
             if (!$jobData) {
                 if ($once) {
@@ -147,9 +158,7 @@ class QueueConsumeCommand extends AbstractCommand
                 $jobCount++;
             } catch (Throwable $exception) {
                 if ($isVerbose) {
-                    $output->writeLine(
-                        "⚠ Job $class failed: {$exception->getMessage()} (attempt $attempts)",
-                    );
+                    $output->writeLine("Job $class failed on attempt $attempts (" . $exception::class . ').');
                 }
 
                 if ($leased) {
@@ -157,7 +166,7 @@ class QueueConsumeCommand extends AbstractCommand
                         $jobData,
                         $exception,
                         (int) config('queue:max_attempts', 3),
-                        (int) config('queue:retry_delay', 5),
+                        $this->retryDelay($attempts),
                     );
                     $jobCount++;
                     if ($once) {
@@ -211,6 +220,20 @@ class QueueConsumeCommand extends AbstractCommand
         return static::SUCCESS;
     }
 
+    private function retryDelay(int $attempts): int
+    {
+        $base  = max(0, (int) config('queue:retry_delay', 5));
+        $limit = (int) config('queue:retry_max_delay', 0);
+        if ($limit <= 0 || $base === 0) {
+            return $base;
+        }
+
+        // Equal jitter spreads retries over the upper half of the capped delay.
+        $delay = (int) min($limit, $base * 2 ** min(62, $attempts - 1));
+
+        return random_int((int) ceil($delay / 2), $delay);
+    }
+
     /**
      * @return string[] ordered a list of channels to listen to
      */
@@ -249,7 +272,11 @@ class QueueConsumeCommand extends AbstractCommand
     private function popFromChannels(array $channels): array
     {
         foreach ($channels as $channel) {
-            $job = queue($channel)->pop();
+            $queue  = queue($channel);
+            $driver = $queue->driver();
+            $job    = $driver instanceof PDODriver
+                ? $driver->reserve((int) config('queue:max_attempts', 3))
+                : $queue->pop();
             if ($job) {
                 return [$job, $channel];
             }

@@ -17,7 +17,8 @@ verified documentation-only changes can be merged and published by the agent.
 
 `naf/queue` queues class-name jobs and runs them through the NAF CLI worker. Install with
 `composer require naf/queue`; `naf/cli` is a dependency. The default bootstrap uses a file
-driver; an SQLite driver and driver interfaces are also available. The scheduler is a separate
+driver. The PDO driver supports MariaDB/MySQL, PostgreSQL and SQLite. A separate legacy
+SQLite driver is also available. The scheduler is a separate
 plugin that can enqueue work here.
 
 ## Use it
@@ -57,6 +58,15 @@ Use `queue($channel)` only with a driver supporting channels. `queue()->pushAfte
 requires `DelayedQueueDriverInterface` (the PDO driver supports it). Other drivers fail explicitly;
 never sleep in a worker to implement a delay. Delayed jobs keep normal transactional enqueue,
 coalescing, leases and retry behavior.
+
+## Recover failed PDO jobs
+
+Run `PDODriver::install()` in an explicit migration to add `naf_queue_job_attempts`, then restart
+workers. This table records failures, retries, expired reservations and recoveries. Treat its
+payloads as sensitive. Use `queue:retry-failed --id=42` for a single failed queue row or omit
+the ID for bulk recovery. A conflicting active deduplication key leaves the failed job intact.
+A positive `queue:retry_max_delay` enables capped exponential backoff with jitter for leased jobs.
+For diagnostics use `QueueFailureDetailsInterface` on exceptions with a safe, fixed description.
 
 ## Change it here
 
