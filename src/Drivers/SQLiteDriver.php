@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Naf\Queue\Drivers;
 
+use Naf\Queue\Dependency\RequiresService;
 use PDO;
 
 class SQLiteDriver implements QueueDriverInterface
@@ -40,6 +41,7 @@ class SQLiteDriver implements QueueDriverInterface
         $job  = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($job) {
+            RequiresService::requireNoServices($job['class']);
             $this->db->prepare("DELETE FROM queue WHERE id = ?")->execute([$job['id']]);
 
             return [

@@ -10,6 +10,9 @@ use Naf\CLI\Core\Output;
 use Naf\Decorators\AutoResolvingContainer;
 use Naf\Queue\Core\QueueJobInterface;
 use Naf\Queue\Decorators\Drivers\ChannelDeadletterDriverInterface;
+use Naf\Queue\Dependency\DependencyConfigurationException;
+use Naf\Queue\Dependency\DependencyUnavailableException;
+use Naf\Queue\Drivers\FileDriver;
 use Naf\Queue\Drivers\JobDeadletteredException;
 use Naf\Queue\Drivers\LeaseQueueDriverInterface;
 use Naf\Queue\Drivers\PDODriver;
@@ -48,6 +51,7 @@ class QueueConsumeCommand extends AbstractCommand
             return self::SUCCESS;
         }
 
+        $reported    = null;
         $jobCount    = 0;
         $maxJobs     = $input->getOption('max-jobs') ?? null;
         $maxRuntime  = $input->getOption('max-runtime') ?? null;
@@ -93,6 +97,17 @@ class QueueConsumeCommand extends AbstractCommand
 
             try {
                 [$jobData, $channelUsed] = $this->popFromChannels($channels);
+            } catch (DependencyConfigurationException $error) {
+                if ($reported !== $error->getMessage()) {
+                    $reported = $error->getMessage();
+                    $output->writeLine($reported);
+                    log()->error($reported);
+                }
+                if ($once) {
+                    return static::ERROR;
+                }
+                sleep(static::SLEEP_DELAY);
+                continue;
             } catch (JobDeadletteredException $error) {
                 log()->error($error->getMessage());
                 ++$jobCount;
@@ -157,6 +172,17 @@ class QueueConsumeCommand extends AbstractCommand
 
                 $jobCount++;
             } catch (Throwable $exception) {
+                if ($exception instanceof DependencyUnavailableException && $queue->driver() instanceof PDODriver
+                    && $queue->driver()->deferUnavailable($jobData, $exception)) {
+                    if ($isVerbose) {
+                        $output->writeLine("Job $class waiting for service $exception->service.");
+                    }
+                    ++$jobCount;
+                    if ($once) {
+                        return static::SUCCESS;
+                    }
+                    continue;
+                }
                 if ($isVerbose) {
                     $output->writeLine("Job $class failed on attempt $attempts (" . $exception::class . ').');
                 }
@@ -175,7 +201,16 @@ class QueueConsumeCommand extends AbstractCommand
                     continue;
                 }
 
-                if ($attempts >= config('queue:max_attempts', 3)) {
+                $final = $attempts >= config('queue:max_attempts', 3);
+                if (!$final) {
+                    sleep(config('queue:retry_delay', 5));
+                }
+                // Named channels wrap the file driver. Pass the original envelope through
+                // retries without adding error metadata to the job's constructor arguments.
+                $base = queue()->driver();
+                if ($base instanceof FileDriver) {
+                    $base->failAttempt($channelUsed, $jobData, $exception, $attempts, $final);
+                } elseif ($final) {
                     $driver = $queue->driver();
 
                     if ($driver instanceof ChannelDeadletterDriverInterface) {
@@ -183,7 +218,12 @@ class QueueConsumeCommand extends AbstractCommand
                     } elseif ($driver instanceof QueueDeadletterDriverInterface) {
                         $driver->deadletter($class, $payload, $exception);
                     }
+                } else {
+                    $payload['_attempts'] = $attempts;
+                    $queue->push($class, $payload);
+                }
 
+                if ($final) {
                     if ($isVerbose) {
                         $output->writeLine("❌ Giving up on $class after $attempts attempts.");
                     }
@@ -194,13 +234,8 @@ class QueueConsumeCommand extends AbstractCommand
                             . $exception->getMessage(),
                     );
                     $jobCount++;
-                } else {
-                    $payload['_attempts'] = $attempts;
-                    sleep(config('queue:retry_delay', 5));
-                    $queue->push($class, $payload);
-                    if ($isVerbose) {
-                        $output->writeLine("🔁 Retrying $class...");
-                    }
+                } elseif ($isVerbose) {
+                    $output->writeLine("🔁 Retrying $class...");
                 }
                 if ($once) {
                     return static::ERROR;

@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Tests\Unit;
 
+use InvalidArgumentException;
 use Naf\Queue\Core\Queue;
 use Naf\Queue\Drivers\PDODriver;
 use Naf\Queue\Drivers\QueueFailureDetailsInterface;
 use PDO;
 use PDOException;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -251,6 +253,111 @@ final class PDODriverTest extends TestCase
         $this->pdo->rollBack();
         self::assertSame(0, (int) $this->pdo->query('SELECT COUNT(*) FROM naf_queue_jobs')->fetchColumn());
         self::assertSame(0, (int) $this->pdo->query('SELECT COUNT(*) FROM naf_queue_job_attempts')->fetchColumn());
+    }
+
+    public function testInstallMovesOnlyExistingFailuresAndRetainsErrorsAcrossManualRetries(): void
+    {
+        $payload = ['_job_id' => 'same', 'error' => 'business field', 'errors' => [1, 2]];
+        $this->driver->enqueue('Job', $payload);
+        $first = $this->driver->reserve();
+        $this->driver->release($first, new RuntimeException('private', 7), 2, 0);
+        $this->driver->release($this->driver->reserve(), new SafeFailure('secret'), 2, 0);
+        $this->driver->enqueue('Live', []);
+        $live = $this->driver->reserve();
+        $this->driver->enqueueAt('Later', [], time() + 300);
+        $driver = new PDODriver($this->pdo, deadletters: 'order');
+        $driver->install();
+        $driver->install();
+        self::assertSame(['reserved', 'ready'], $this->pdo->query('SELECT state FROM naf_queue_jobs ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
+        $driver->acknowledge($live);
+
+        $failure = $this->pdo->query('SELECT * FROM "order"')->fetch(PDO::FETCH_ASSOC);
+        self::assertSame($first['id'], (string) $failure['id']);
+        self::assertSame(2, $failure['attempts']);
+        self::assertGreaterThan(0, $failure['failed_at']);
+        self::assertSame($payload, json_decode($failure['payload'], true));
+        $errors = json_decode($failure['errors'], true);
+        self::assertSame([1, 2], array_column($errors, 'attempt'));
+        self::assertSame('RuntimeException (code 7)', $errors[0]['error']);
+        self::assertStringContainsString('Validator timed out', $errors[1]['error']);
+        self::assertStringNotContainsString('secret', $failure['errors']);
+
+        self::assertSame(1, $driver->retryFailed(id: $failure['id']));
+        $retry = $driver->reserve();
+        self::assertSame(1, $retry['attempts']);
+        self::assertSame($payload, $retry['payload']);
+        self::assertSame($errors, $retry['errors']);
+        $driver->release($retry, new RuntimeException('still broken'), 1, 0);
+        $errors = json_decode($this->pdo->query('SELECT errors FROM "order"')->fetchColumn(), true);
+        self::assertSame([1, 2, 1], array_column($errors, 'attempt'));
+        self::assertSame(1, $driver->retryFailed());
+        $driver->acknowledge($driver->reserve());
+        self::assertSame(0, $this->pdo->query('SELECT COUNT(*) FROM "order"')->fetchColumn());
+        self::assertSame('recovered', $this->pdo->query('SELECT outcome FROM naf_queue_job_attempts ORDER BY id DESC')->fetchColumn());
+    }
+
+    public function testMigrationRetainsLastErrorFromBeforeAttemptHistory(): void
+    {
+        $this->pdo->exec("INSERT INTO naf_queue_jobs(job_class,payload,state,attempts,available_at,created_at,last_error)
+            VALUES('OldJob','[]','failed',3,10,10,'Previous failure')");
+        $driver = new PDODriver($this->pdo, deadletters: 'quarantine');
+        $driver->install();
+        $row    = $this->pdo->query('SELECT * FROM quarantine')->fetch(PDO::FETCH_ASSOC);
+        $errors = json_decode($row['errors'], true, flags: JSON_THROW_ON_ERROR);
+        self::assertNull($row['failed_at']);
+        self::assertSame(['Previous failure'], array_column($errors, 'error'));
+        self::assertSame(1, $driver->retryFailed());
+        $retry = $driver->reserve();
+        self::assertSame($errors, $retry['errors']);
+        $driver->release($retry, new RuntimeException(), 1, 0);
+        $history = json_decode($this->pdo->query('SELECT errors FROM quarantine')->fetchColumn(), true);
+        self::assertSame([3, 1], array_column($history, 'attempt'));
+    }
+
+    public function testSeparateDeadlettersRespectRollbackAndPendingKeys(): void
+    {
+        $driver = new PDODriver($this->pdo, deadletters: 'quarantine');
+        $driver->install();
+        $driver->enqueue('Job', ['_job_id' => 'same']);
+        $job = $driver->reserve();
+        $this->pdo->exec("CREATE TRIGGER reject_failure BEFORE INSERT ON quarantine
+            BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END");
+
+        try {
+            $driver->release($job, new RuntimeException(), 1, 0);
+            self::fail('A failed insert must not consume the reservation.');
+        } catch (PDOException $error) {
+            self::assertStringContainsString('storage unavailable', $error->getMessage());
+        }
+        self::assertSame('reserved', $this->pdo->query('SELECT state FROM naf_queue_jobs')->fetchColumn());
+        self::assertSame(0, $this->pdo->query('SELECT COUNT(*) FROM naf_queue_job_attempts')->fetchColumn());
+        $this->pdo->exec('DROP TRIGGER reject_failure');
+        $driver->release($job, new RuntimeException(), 1, 0);
+        $driver->enqueue('Job', ['_job_id' => 'same']);
+        self::assertSame(0, $driver->retryFailed());
+        $driver->acknowledge($driver->reserve());
+
+        $this->pdo->beginTransaction();
+        $driver->deadletter('RolledBack', [], new RuntimeException());
+        $this->pdo->rollBack();
+        self::assertSame(1, $this->pdo->query('SELECT COUNT(*) FROM quarantine')->fetchColumn());
+        $this->driver->deadletter('OldWorker', [], new RuntimeException());
+        self::assertSame(2, $driver->retryFailed());
+        self::assertSame(0, $this->pdo->query('SELECT COUNT(*) FROM quarantine')->fetchColumn());
+    }
+
+    #[TestWith([''])]
+    #[TestWith(['naf_queue_jobs'])]
+    #[TestWith(['NAF_QUEUE_JOB_ATTEMPTS'])]
+    #[TestWith(['naf_queue_services'])]
+    #[TestWith(['schema.jobs'])]
+    #[TestWith(['/tmp/failed'])]
+    #[TestWith(['bad"; DROP TABLE jobs'])]
+    #[TestWith(['0123456789'])]
+    public function testRejectsUnsafeDeadletterTableNames(string $table): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        new PDODriver($this->pdo, deadletters: $table);
     }
 }
 
