@@ -245,6 +245,10 @@ final class PDODriver implements LeaseQueueDriverInterface, QueueDeadletterDrive
                 $configurationError = $error;
             }
             $skip[] = $row['job_class'];
+            // Release this job and its service locks before scanning again. A competing
+            // worker may hold the next job while waiting for the same service row.
+            $this->pdo->commit();
+            $this->pdo->beginTransaction();
         }
     }
 
