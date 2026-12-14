@@ -9,6 +9,7 @@ use Naf\Queue\Dependency\DependencyUnavailableException;
 use Naf\Queue\Dependency\RequiresService;
 use Naf\Queue\Drivers\PDODriver;
 use PDO;
+use PDOStatement;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -76,6 +77,36 @@ final class CircuitBreakerTest extends TestCase
         self::assertSame('CLOSED', $worker->serviceStatus()['api']['state']);
         $driver->release($retry, new RuntimeException(), 1, 0);
         self::assertSame(1, $this->db->query('SELECT COUNT(*) FROM quarantine')->fetchColumn());
+    }
+
+    public function testSkippingABlockedClassReleasesLocksBeforeScanningAgain(): void
+    {
+        $file = tmpfile();
+        $dsn  = 'sqlite:' . stream_get_meta_data($file)['uri'];
+        $db   = new class ($dsn) extends PDO {
+            public PDODriver $producer;
+
+            public function prepare(string $query, array $options = []): PDOStatement|false
+            {
+                // Interleave a second connection exactly between the blocked class and the next scan.
+                if (str_contains($query, 'job_class NOT IN')) {
+                    $this->producer->enqueueAt('Local', [], 0);
+                }
+
+                return parent::prepare($query, $options);
+            }
+        };
+        $db->producer = new PDODriver(new PDO($dsn, options: [PDO::ATTR_TIMEOUT => 0]));
+        $worker       = new PDODriver($db, services: ['api' => ['probe' => static fn() => false]]);
+        $worker->install();
+        $worker->enqueue(ApiJob::class, []);
+        $worker->deferUnavailable($worker->reserve(), new DependencyUnavailableException('api'));
+
+        $job = $worker->reserve();
+        self::assertSame('Local', $job['class']);
+        $worker->acknowledge($job);
+        self::assertFalse($db->inTransaction());
+        self::assertSame([0], $db->query('SELECT attempts FROM naf_queue_jobs')->fetchAll(PDO::FETCH_COLUMN));
     }
 
     public function testServiceCapacityIsSharedAcrossClassesAndReleasedOnExpiry(): void
