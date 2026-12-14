@@ -83,7 +83,8 @@ For the PDO driver, run `$driver->install()` to create `naf_queue_services`. Ann
 the job class with `#[Naf\Queue\Dependency\RequiresService('api')]`. Register the exact
 name in `queue.services.api` with a bounded `probe` callback or health check object and
 an `interval` in seconds. Repeat the attribute to require multiple services. Only
-class metadata is trusted. File and legacy SQLite queues cannot coordinate service
+class metadata is trusted. Limit simultaneous reservations for a service with
+`maxConcurrentJobs` when its capacity is smaller than the worker pool. File and legacy SQLite queues cannot coordinate service
 leases. Use the PDO driver for dependent jobs, including SQLite databases.
 
 A client can throw `DependencyUnavailableException('api')` for a confirmed outage.

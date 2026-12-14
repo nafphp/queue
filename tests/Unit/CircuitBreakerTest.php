@@ -78,6 +78,31 @@ final class CircuitBreakerTest extends TestCase
         self::assertSame(1, $this->db->query('SELECT COUNT(*) FROM quarantine')->fetchColumn());
     }
 
+    public function testServiceCapacityIsSharedAcrossClassesAndReleasedOnExpiry(): void
+    {
+        $services = [
+            'api'  => ['probe' => static fn() => true, 'maxConcurrentJobs' => 1],
+            'mail' => ['probe' => static fn() => true],
+        ];
+        $a = new PDODriver($this->db, services: $services);
+        $b = new PDODriver($this->db, services: $services);
+        $a->enqueue(ApiJob::class, []);
+        $a->enqueue(BothJob::class, []);
+        $a->enqueue('Local', []);
+        $job = $a->reserve();
+        self::assertSame(ApiJob::class, $job['class']);
+        $local = $b->reserve();
+        self::assertSame('Local', $local['class']);
+        $b->acknowledge($local);
+        self::assertNull($b->reserve());
+        self::assertSame(0, $this->db->query('SELECT attempts FROM naf_queue_jobs WHERE id=2')->fetchColumn());
+        $this->db->exec('UPDATE naf_queue_jobs SET lease_until=0 WHERE id=1');
+        $recovered = $b->reserve();
+        self::assertSame($job['id'], $recovered['id']);
+        $b->acknowledge($recovered);
+        self::assertSame(BothJob::class, $a->reserve()['class']);
+    }
+
     public function testThresholdResetsOnSuccessAndOtherDependencyCanBlock(): void
     {
         $driver = new PDODriver($this->db, services: [

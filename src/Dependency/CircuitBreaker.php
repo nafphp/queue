@@ -66,10 +66,12 @@ final class CircuitBreaker
     }
 
     /** Lock in a consistent order, in the same short transaction as the job claim. */
-    public function available(array $names): bool
+    public function available(array $names, callable $activeJobs): bool
     {
         foreach ($names as $name) {
-            if ($this->state($this->services[$name], true)['state'] !== 'CLOSED') {
+            $service = $this->services[$name];
+            if ($this->state($service, true)['state'] !== 'CLOSED'
+                || ($service->maxConcurrentJobs !== null && $activeJobs($name) >= $service->maxConcurrentJobs)) {
                 return false;
             }
         }
@@ -103,6 +105,7 @@ final class CircuitBreaker
                 // Transport exceptions can carry URLs, tokens and credentials.
                 $healthy = false;
             }
+            $due                  = $state['next_check_at'];
             $state['lease_until'] = null;
             if ($healthy) {
                 $state['state']            = 'CLOSED';
@@ -113,6 +116,12 @@ final class CircuitBreaker
                 $state['next_check_at']    = $service->healthInterval ? time() + $service->healthInterval : null;
             } else {
                 $this->failed($state, $service, 'health_check_failed');
+            }
+            // Preserve a fixed cadence when a minute ticker or a busy worker runs slightly late.
+            $period = $healthy ? $service->healthInterval : $service->interval;
+            if ($period && $due && $due <= $now && $service->maxInterval === null && $state['next_check_at']
+                && (($healthy && $closed) || (!$healthy && !$closed))) {
+                $state['next_check_at'] = $due + (intdiv(time() - $due, $period) + 1) * $period;
             }
             $this->store->update($state, true);
         }

@@ -199,17 +199,31 @@ final class PDODriver implements LeaseQueueDriverInterface, QueueDeadletterDrive
         return $result;
     }
 
+    /** The service row is locked until the claim commits. Expired job leases free capacity automatically. */
+    private function activeJobs(string $service): int
+    {
+        $statement = $this->pdo->prepare("SELECT job_class, COUNT(*) AS total FROM naf_queue_jobs
+            WHERE state='reserved' AND lease_until>? GROUP BY job_class");
+        $statement->execute([time()]);
+        $count = 0;
+        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            if (in_array($service, $this->breaker->requirements($row['job_class']), true)) {
+                $count += (int) $row['total'];
+            }
+        }
+
+        return $count;
+    }
+
     /** Skip whole blocked classes. Never claim, increment or reorder a waiting job. */
     private function nextJob(int $now): ?array
     {
-        $retry = $this->deadletterTable === null ? ''
-            : ', EXISTS (SELECT 1 FROM naf_queue_job_attempts WHERE retry_job_id=naf_queue_jobs.id) AS requeued';
         $skip               = [];
         $configurationError = null;
         while (true) {
             $filter = $skip === [] ? '' : ' AND job_class NOT IN (' . implode(',', array_fill(0, count($skip), '?')) . ')';
             $query  = $this->pdo->prepare(
-                "SELECT *$retry FROM naf_queue_jobs WHERE ((state='ready' AND available_at<=?) OR (state='reserved' AND lease_until<=?))"
+                "SELECT * FROM naf_queue_jobs WHERE ((state='ready' AND available_at<=?) OR (state='reserved' AND lease_until<=?))"
                     . $filter . ' ORDER BY id LIMIT 1' . $this->lock(),
             );
             $query->execute([$now, $now, ...$skip]);
@@ -224,7 +238,7 @@ final class PDODriver implements LeaseQueueDriverInterface, QueueDeadletterDrive
             }
 
             try {
-                if ($this->breaker->available($this->breaker->requirements($row['job_class']))) {
+                if ($this->breaker->available($this->breaker->requirements($row['job_class']), $this->activeJobs(...))) {
                     return $row;
                 }
             } catch (DependencyConfigurationException $error) {
@@ -280,7 +294,7 @@ final class PDODriver implements LeaseQueueDriverInterface, QueueDeadletterDrive
                 'attempts'   => (int) $row['attempts'] + 1,
                 'started_at' => $now,
             ];
-            if ($this->deadletterTable !== null && ($row['attempts'] > 0 || $row['requeued'])) {
+            if ($this->deadletterTable !== null && ($row['attempts'] > 0 || $this->isManualRetry($row['id']))) {
                 $reservation['errors'] = $this->failureHistory($row['id']);
             }
             $this->pdo->commit();
@@ -294,15 +308,19 @@ final class PDODriver implements LeaseQueueDriverInterface, QueueDeadletterDrive
         }
     }
 
+    private function isManualRetry(int|string $id): bool
+    {
+        $retry = $this->pdo->prepare('SELECT 1 FROM naf_queue_job_attempts WHERE retry_job_id=? LIMIT 1');
+        $retry->execute([$id]);
+
+        return (bool) $retry->fetchColumn();
+    }
+
     public function acknowledge(array $reservation): void
     {
         $this->transaction(function () use ($reservation): void {
             if ($this->historyAvailable()) {
-                $retry = $this->pdo->prepare('SELECT 1 FROM naf_queue_job_attempts WHERE retry_job_id=? LIMIT 1');
-                $retry->execute([$reservation['id']]);
-                $manualRetry = (bool) $retry->fetchColumn();
-                $retry->closeCursor();
-                if ($reservation['attempts'] > 1 || $manualRetry) {
+                if ($reservation['attempts'] > 1 || $this->isManualRetry($reservation['id'])) {
                     $this->record($reservation['id'], 'recovered', null, $reservation['started_at'] ?? null);
                 }
             }
